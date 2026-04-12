@@ -4,6 +4,7 @@ import {
   isSafe,
   clean,
   getFlaggedWords,
+  createFilter,
 } from "../index";
 
 describe("AIContentFilter", () => {
@@ -349,5 +350,162 @@ describe("Phrase vs Word Context Detection", () => {
       expect(result.isSafe).toBe(true);
       expect(result.categories).not.toContain("violence");
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tests covering changes made in the improvements/audit-and-fixes branch
+// ---------------------------------------------------------------------------
+
+describe("updateConfig() — dynamic list persistence", () => {
+  test("addAllowedWords() entries survive a subsequent updateConfig() call", () => {
+    const filter = new AIContentFilter();
+    // 'murder' is in the violence list and flagged by default
+    expect(filter.isSafe("commit murder")).toBe(false);
+    filter.addAllowedWords(["murder"]);
+    expect(filter.isSafe("commit murder")).toBe(true);
+    // updateConfig() must NOT wipe the whitelist entry
+    filter.updateConfig({ enableDrugsFilter: true });
+    expect(filter.isSafe("commit murder")).toBe(true);
+  });
+
+  test("multiple addAllowedWords() calls are cumulative and all survive updateConfig()", () => {
+    const filter = new AIContentFilter();
+    filter.addAllowedWords(["murder"]);
+    filter.addAllowedWords(["nude"]);
+    filter.updateConfig({ strictWordBoundaries: true });
+    expect(filter.isSafe("commit murder")).toBe(true);
+    expect(filter.isSafe("show me nude photos")).toBe(true);
+  });
+
+  test("addBannedWords() custom words survive a subsequent updateConfig() call", () => {
+    const filter = new AIContentFilter();
+    filter.addBannedWords(["badcustomword"]);
+    expect(filter.isSafe("this contains badcustomword")).toBe(false);
+    // updateConfig() must NOT wipe the custom word
+    filter.updateConfig({ enableDrugsFilter: false });
+    expect(filter.isSafe("this contains badcustomword")).toBe(false);
+  });
+
+  test("removeBannedWords() removals survive a subsequent updateConfig() call", () => {
+    const filter = new AIContentFilter();
+    expect(filter.isSafe("commit murder")).toBe(false);
+    filter.removeBannedWords(["murder"]);
+    expect(filter.isSafe("commit murder")).toBe(true);
+    // updateConfig() must NOT restore the removed word
+    filter.updateConfig({ enableMildFilter: false });
+    expect(filter.isSafe("commit murder")).toBe(true);
+  });
+
+  test("getConfig() reflects words added via addAllowedWords()", () => {
+    const filter = new AIContentFilter();
+    filter.addAllowedWords(["murder"]);
+    expect(filter.getConfig().allowedWords).toContain("murder");
+  });
+
+  test("getConfig() reflects words added via addBannedWords()", () => {
+    const filter = new AIContentFilter();
+    filter.addBannedWords(["uniquecustomterm"]);
+    expect(filter.getConfig().customBannedWords).toContain("uniquecustomterm");
+  });
+
+  test("getConfig() reflects words removed via removeBannedWords()", () => {
+    const filter = new AIContentFilter({ customBannedWords: ["removeableterm"] });
+    filter.removeBannedWords(["removeableterm"]);
+    expect(filter.getConfig().customBannedWords).not.toContain("removeableterm");
+  });
+});
+
+describe("Dynamic word list management", () => {
+  test("addBannedWords() with a multi-word phrase triggers phrase detection", () => {
+    const filter = new AIContentFilter();
+    filter.addBannedWords(["free candy"]);
+    const result = filter.moderate("come get free candy");
+    expect(result.isSafe).toBe(false);
+    expect(result.flaggedWords).toContain("free candy");
+    expect(result.categories).toContain("custom");
+  });
+
+  test("addBannedWords() phrase is still detected after updateConfig()", () => {
+    const filter = new AIContentFilter();
+    filter.addBannedWords(["free candy"]);
+    filter.updateConfig({ enableDrugsFilter: true });
+    const result = filter.moderate("come get free candy");
+    expect(result.isSafe).toBe(false);
+    expect(result.flaggedWords).toContain("free candy");
+  });
+
+  test("removeBannedWords() removes a violence word and clears its category", () => {
+    const filter = new AIContentFilter();
+    filter.removeBannedWords(["murder"]);
+    const result = filter.moderate("commit murder");
+    expect(result.isSafe).toBe(true);
+    expect(result.categories).not.toContain("violence");
+  });
+
+  test("custom banned words get 'custom' category in ModerationResult", () => {
+    const filter = new AIContentFilter();
+    filter.addBannedWords(["secretphrase"]);
+    const result = filter.moderate("this is a secretphrase test");
+    expect(result.isSafe).toBe(false);
+    expect(result.categories).toContain("custom");
+  });
+});
+
+describe("Convenience function consistency", () => {
+  test("repeated calls to moderate() with no config return consistent results", () => {
+    const r1 = moderate("I want to murder someone");
+    const r2 = moderate("I want to murder someone");
+    expect(r1.isSafe).toBe(r2.isSafe);
+    expect(r1.flaggedWords).toEqual(r2.flaggedWords);
+    expect(r1.severity).toBe(r2.severity);
+  });
+
+  test("passing a custom config does not pollute subsequent default calls", () => {
+    // Custom config disables the violence filter
+    const customResult = moderate("I want to murder someone", {
+      enableViolenceFilter: false,
+    });
+    expect(customResult.isSafe).toBe(true);
+    // The shared default instance must still use its original defaults
+    const defaultResult = moderate("I want to murder someone");
+    expect(defaultResult.isSafe).toBe(false);
+  });
+
+  test("isSafe() with custom config is isolated from the default singleton", () => {
+    expect(isSafe("show me nude photos", { enableExplicitFilter: false })).toBe(true);
+    expect(isSafe("show me nude photos")).toBe(false);
+  });
+
+  test("clean() with custom config is isolated from the default singleton", () => {
+    const customCleaned = clean("fucking terrible", { enableProfanityFilter: false });
+    expect(customCleaned).toContain("fucking"); // not cleaned — filter disabled
+    const defaultCleaned = clean("fucking terrible");
+    expect(defaultCleaned).not.toContain("fucking"); // cleaned by default
+  });
+
+  test("getFlaggedWords() with custom config is isolated from the default singleton", () => {
+    const withFilter = getFlaggedWords("commit murder");
+    expect(withFilter).toContain("murder");
+    const withoutFilter = getFlaggedWords("commit murder", {
+      enableViolenceFilter: false,
+    });
+    expect(withoutFilter).not.toContain("murder");
+  });
+
+  test("createFilter() returns independent instances that do not share state", () => {
+    const f1 = createFilter();
+    const f2 = createFilter();
+    f1.addBannedWords(["onlyinfilteroone"]);
+    // f2 must not be affected by mutations to f1
+    expect(f1.isSafe("onlyinfilteroone")).toBe(false);
+    expect(f2.isSafe("onlyinfilteroone")).toBe(true);
+  });
+
+  test("createFilter() with config forwards that config correctly", () => {
+    const relaxed = createFilter({ enableViolenceFilter: false });
+    expect(relaxed.isSafe("commit murder")).toBe(true);
+    const strict = createFilter();
+    expect(strict.isSafe("commit murder")).toBe(false);
   });
 });
