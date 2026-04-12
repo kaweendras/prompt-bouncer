@@ -14,9 +14,7 @@
     "sourceMap": true,
     "removeComments": false,
     "moduleResolution": "node",
-    "allowSyntheticDefaultImports": true,
-    "experimentalDecorators": true,
-    "emitDecoratorMetadata": true
+    "allowSyntheticDefaultImports": true
   },
   "include": [
     "src/**/*"

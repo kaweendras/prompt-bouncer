@@ -9,67 +9,132 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    
+    permissions:
+      contents: read
+
     strategy:
       matrix:
         node-version: [16, 18, 20]
-        
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        
+
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-          
+
       - name: Cache dependencies
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: ~/.npm
           key: ${{ runner.os }}-node-${{ matrix.node-version }}-${{ hashFiles('**/package-lock.json') }}
           restore-keys: |
             ${{ runner.os }}-node-${{ matrix.node-version }}-
             ${{ runner.os }}-node-
-            
+
       - name: Install dependencies
         run: npm ci
-        
+
       - name: Run linting (if available)
         run: npm run lint || echo "No linting script found"
         continue-on-error: true
-        
+
       - name: Run tests
         run: npm test
-        
+
       - name: Build package
         run: npm run build
-        
+
       - name: Test package installation
         run: |
           npm pack
           npm install -g prompt-bouncer-*.tgz
-          
+
   build-check:
     runs-on: ubuntu-latest
-    
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '18'
-          
+
       - name: Install dependencies
         run: npm ci
-        
+
       - name: Check TypeScript compilation
         run: npx tsc --noEmit
-        
+
       - name: Check for build artifacts
         run: |
           npm run build
           test -f dist/index.js || (echo "dist/index.js not found" && exit 1)
           test -f dist/index.d.ts || (echo "dist/index.d.ts not found" && exit 1)
+
+  report:
+    name: Post PR Comment
+    runs-on: ubuntu-latest
+    needs: [test, build-check]
+    # Run on PRs only, and always run so we can report failures too
+    if: always() && github.event_name == 'pull_request'
+    permissions:
+      pull-requests: write
+
+    steps:
+      - name: Post or update CI result comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const testResult   = '${{ needs.test.result }}';
+            const buildResult  = '${{ needs.build-check.result }}';
+            const allPassed    = testResult === 'success' && buildResult === 'success';
+
+            const icon = (r) => r === 'success' ? '✅' : '❌';
+            const runUrl = `${context.payload.repository.html_url}/actions/runs/${context.runId}`;
+
+            const body = [
+              '<!-- ci-report-marker -->',
+              `## ${allPassed ? '✅' : '❌'} CI Results`,
+              '',
+              '| Job | Result |',
+              '|-----|--------|',
+              `| Tests (Node 16, 18, 20) | ${icon(testResult)} \`${testResult}\` |`,
+              `| Build & type check      | ${icon(buildResult)} \`${buildResult}\` |`,
+              '',
+              allPassed
+                ? '**All checks passed — ready to merge.**'
+                : `**Some checks failed. See the [workflow run](${runUrl}) for details.**`,
+            ].join('\n');
+
+            // Find an existing report comment and update it in place,
+            // so repeated pushes to the PR produce one comment, not many.
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find(c => c.body.includes('<!-- ci-report-marker -->'));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner:      context.repo.owner,
+                repo:       context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner:        context.repo.owner,
+                repo:         context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
