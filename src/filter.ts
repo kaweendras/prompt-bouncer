@@ -1,5 +1,5 @@
 import { FilterConfig, ModerationResult } from "./types";
-import { DETECTION_CATEGORIES, getAllKeywords } from "./wordLists";
+import { DETECTION_CATEGORIES } from "./wordLists";
 
 /**
  * Default configuration for the content filter
@@ -24,12 +24,23 @@ const DEFAULT_CONFIG: Required<FilterConfig> = {
 export class AIContentFilter {
   private config: Required<FilterConfig>;
   private bannedWords: Set<string>;
+  // Phrases are kept in a separate set so moderate() never has to re-scan
+  // the full bannedWords set looking for spaces on every call.
+  private bannedPhrases: Set<string>;
   private allowedWords: Set<string>;
+  // Reverse-lookup map so getCategoryForWord() is O(1) instead of O(n).
+  private wordToCategory: Map<string, string>;
+  // Tracks words explicitly removed at runtime so they stay removed across
+  // updateConfig() calls, even if they originate from a built-in category.
+  private _removedWords: Set<string>;
 
   constructor(config: FilterConfig = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.bannedWords = new Set();
+    this.bannedPhrases = new Set();
     this.allowedWords = new Set(this.config.allowedWords);
+    this.wordToCategory = new Map();
+    this._removedWords = new Set();
     this.initializeBannedWords();
   }
 
@@ -39,13 +50,16 @@ export class AIContentFilter {
   private initializeBannedWords(): void {
     // Add words from enabled categories
     Object.entries(DETECTION_CATEGORIES).forEach(([categoryName, category]) => {
-      const shouldInclude = this.shouldIncludeCategory(categoryName);
-      if (shouldInclude) {
+      if (this.shouldIncludeCategory(categoryName)) {
         category.keywords.forEach((word) => {
           const processedWord = this.config.caseSensitive
             ? word
             : word.toLowerCase();
           this.bannedWords.add(processedWord);
+          this.wordToCategory.set(processedWord, categoryName);
+          if (processedWord.includes(" ")) {
+            this.bannedPhrases.add(processedWord);
+          }
         });
       }
     });
@@ -56,6 +70,18 @@ export class AIContentFilter {
         ? word
         : word.toLowerCase();
       this.bannedWords.add(processedWord);
+      this.wordToCategory.set(processedWord, "custom");
+      if (processedWord.includes(" ")) {
+        this.bannedPhrases.add(processedWord);
+      }
+    });
+
+    // Re-apply explicit runtime removals so they survive updateConfig() calls,
+    // even for words that originate from a built-in category.
+    this._removedWords.forEach((word) => {
+      this.bannedWords.delete(word);
+      this.wordToCategory.delete(word);
+      this.bannedPhrases.delete(word);
     });
   }
 
@@ -169,17 +195,10 @@ export class AIContentFilter {
   }
 
   /**
-   * Get category for a specific word
+   * Get category for a specific word — O(1) via reverse-lookup map.
    */
   private getCategoryForWord(word: string): string {
-    for (const [categoryName, category] of Object.entries(
-      DETECTION_CATEGORIES
-    )) {
-      if (category.keywords.includes(word)) {
-        return categoryName;
-      }
-    }
-    return "custom";
+    return this.wordToCategory.get(word) ?? "custom";
   }
 
   /**
@@ -239,26 +258,24 @@ export class AIContentFilter {
     const categories: Set<string> = new Set();
     const normalizedText = this.normalizeText(text);
 
-    // First, check for multi-word phrases (higher priority)
-    this.bannedWords.forEach((bannedWord) => {
-      if (bannedWord.includes(" ")) {
-        // Multi-word phrase
-        const regex = this.config.strictWordBoundaries
-          ? new RegExp(
-              `\\b${bannedWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
-              this.config.caseSensitive ? "g" : "gi"
-            )
-          : new RegExp(
-              bannedWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-              this.config.caseSensitive ? "g" : "gi"
-            );
+    // First, check for multi-word phrases (higher priority).
+    // bannedPhrases is pre-populated at init — no per-call filtering needed.
+    this.bannedPhrases.forEach((bannedPhrase) => {
+      const regex = this.config.strictWordBoundaries
+        ? new RegExp(
+            `\\b${bannedPhrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
+            this.config.caseSensitive ? "g" : "gi"
+          )
+        : new RegExp(
+            bannedPhrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+            this.config.caseSensitive ? "g" : "gi"
+          );
 
-        if (regex.test(this.config.caseSensitive ? text : normalizedText)) {
-          flaggedWords.push(bannedWord);
-          const category = this.getCategoryForWord(bannedWord);
-          if (category) {
-            categories.add(category);
-          }
+      if (regex.test(this.config.caseSensitive ? text : normalizedText)) {
+        flaggedWords.push(bannedPhrase);
+        const category = this.getCategoryForWord(bannedPhrase);
+        if (category) {
+          categories.add(category);
         }
       }
     });
@@ -326,7 +343,8 @@ export class AIContentFilter {
   }
 
   /**
-   * Add custom words to banned list
+   * Add custom words to banned list.
+   * Syncs back to config so a subsequent updateConfig() call preserves them.
    */
   public addBannedWords(words: string[]): void {
     words.forEach((word) => {
@@ -334,23 +352,50 @@ export class AIContentFilter {
         ? word
         : word.toLowerCase();
       this.bannedWords.add(processedWord);
+      this.wordToCategory.set(processedWord, "custom");
+      if (processedWord.includes(" ")) {
+        this.bannedPhrases.add(processedWord);
+      }
+      // If previously removed, un-remove it.
+      this._removedWords.delete(processedWord);
     });
+    // Keep config in sync so updateConfig() doesn't wipe these additions.
+    this.config.customBannedWords = Array.from(
+      new Set([...this.config.customBannedWords, ...words])
+    );
   }
 
   /**
-   * Remove words from banned list
+   * Remove words from banned list.
+   * Syncs back to config so a subsequent updateConfig() call preserves the removal.
    */
   public removeBannedWords(words: string[]): void {
+    const removedNormalized = new Set(
+      words.map((w) => (this.config.caseSensitive ? w : w.toLowerCase()))
+    );
     words.forEach((word) => {
       const processedWord = this.config.caseSensitive
         ? word
         : word.toLowerCase();
       this.bannedWords.delete(processedWord);
+      this.wordToCategory.delete(processedWord);
+      this.bannedPhrases.delete(processedWord);
+      // Record removal so initializeBannedWords() re-applies it after any
+      // future updateConfig() call, even for built-in category words.
+      this._removedWords.add(processedWord);
     });
+    // Keep config in sync for custom words.
+    this.config.customBannedWords = this.config.customBannedWords.filter(
+      (w) =>
+        !removedNormalized.has(
+          this.config.caseSensitive ? w : w.toLowerCase()
+        )
+    );
   }
 
   /**
-   * Add words to allowed list
+   * Add words to allowed list.
+   * Syncs back to config so a subsequent updateConfig() call preserves them.
    */
   public addAllowedWords(words: string[]): void {
     words.forEach((word) => {
@@ -359,6 +404,10 @@ export class AIContentFilter {
         : word.toLowerCase();
       this.allowedWords.add(processedWord);
     });
+    // Keep config in sync so updateConfig() doesn't wipe these additions.
+    this.config.allowedWords = Array.from(
+      new Set([...this.config.allowedWords, ...words])
+    );
   }
 
   /**
@@ -374,6 +423,8 @@ export class AIContentFilter {
   public updateConfig(newConfig: Partial<FilterConfig>): void {
     this.config = { ...this.config, ...newConfig };
     this.bannedWords.clear();
+    this.bannedPhrases.clear();
+    this.wordToCategory.clear();
     this.allowedWords = new Set(this.config.allowedWords);
     this.initializeBannedWords();
   }
