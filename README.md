@@ -1,4 +1,4 @@
-![Prompt Bouncer Banner](https://github.com/kaweendras/prompt-bouncer/blob/a9f50bda78aaa33f5534eb48cb792f8ab2c51ccf/banner.png#L1)
+![Prompt Bouncer Banner](https://raw.githubusercontent.com/kaweendras/prompt-bouncer/a9f50bda78aaa33f5534eb48cb792f8ab2c51ccf/banner.png)
 
 # Prompt Bouncer
 
