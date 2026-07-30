@@ -1,4 +1,4 @@
-![Prompt Bouncer Banner](https://i.postimg.cc/fbLZRxJW/banner.png)
+![Prompt Bouncer Banner](https://raw.githubusercontent.com/kaweendras/prompt-bouncer/a9f50bda78aaa33f5534eb48cb792f8ab2c51ccf/banner.png)
 
 # Prompt Bouncer
 
